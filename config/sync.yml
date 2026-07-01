@@ -1,0 +1,10 @@
+# Flat config for bin/data-sync.
+remote: "/srv/datasets"
+algorithm: sha256
+manifest: .sync-manifest.sha256
+sources:
+  - data/raw
+  - data/processed
+exclude:
+  - "*.tmp"
+  - ".cache/"
