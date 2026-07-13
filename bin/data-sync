@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Dataset sync entry point: rsync transfer plus checksum verification.
+set -euo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+ROOT_DIR=$(cd -- "$SCRIPT_DIR/.." && pwd)
+
+# shellcheck source=../lib/config.sh
+. "$ROOT_DIR/lib/config.sh"
+# shellcheck source=../lib/checksums.sh
+. "$ROOT_DIR/lib/checksums.sh"
+
+DEFAULT_CONFIG="$ROOT_DIR/config/sync.yml"
+
+usage() {
+  cat <<'EOF'
+data-sync - checksum verified dataset sync over rsync
+
+Usage: bin/data-sync [options]
+
+  -c, --config PATH   YAML config file (default: config/sync.yml)
+  -n, --dry-run       show what rsync would transfer, write nothing
+  -V, --verify-only   check the local manifest, transfer nothing
+  -h, --help          print this help
+
+Exit codes: 0 ok, 1 checksum mismatch, 2 usage error, 3 missing tool
+EOF
+}
+
+require_tool() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    printf 'missing required tool: %s\n' "$1" >&2
+    exit 3
+  fi
+}
+
+sync_sources() {
+  local config=$1 dry_run=$2
+  local remote count=0 src
+  remote=$(cfg_get "$config" remote)
+  if [ -z "$remote" ]; then
+    printf 'config is missing a remote value\n' >&2
+    exit 2
+  fi
+
+  local -a rsync_args=(--archive --checksum --human-readable --stats)
+  if [ "$dry_run" -eq 1 ]; then
+    rsync_args+=(--dry-run --itemize-changes)
+  fi
+
+  while IFS= read -r src; do
+    [ -n "$src" ] || continue
+    if [ ! -d "$ROOT_DIR/$src" ]; then
+      printf 'skipping missing source: %s\n' "$src" >&2
+      continue
+    fi
+    printf 'syncing %s -> %s\n' "$src" "$remote"
+    rsync "${rsync_args[@]}" "$ROOT_DIR/$src/" "$remote/$src/"
+    count=$((count + 1))
+  done < <(cfg_list "$config" sources)
+
+  if [ "$count" -eq 0 ]; then
+    printf 'no usable sources in %s\n' "$config" >&2
+    exit 2
+  fi
+  printf 'sources synced: %s\n' "$count"
+}
+
+manifest_path_for() {
+  local config=$1
+  cfg_get "$config" manifest .sync-manifest.sha256
+}
+
+algorithm_for() {
+  local config=$1
+  cfg_get "$config" algorithm sha256
+}
+
+main() {
+  local config=$DEFAULT_CONFIG dry_run=0 verify_only=0
+
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -c|--config)
+        config=${2-}
+        shift 2 || { usage >&2; exit 2; }
+        ;;
+      -n|--dry-run) dry_run=1; shift ;;
+      -V|--verify-only) verify_only=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) printf 'unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+    esac
+  done
+
+  if [ ! -f "$config" ]; then
+    printf 'config not found: %s\n' "$config" >&2
+    exit 2
+  fi
+
+  local manifest algorithm
+  manifest=$(manifest_path_for "$config")
+  algorithm=$(algorithm_for "$config")
+
+  if [ "$verify_only" -eq 1 ]; then
+    manifest_verify "$ROOT_DIR" "$ROOT_DIR/$manifest" "$algorithm"
+    return $?
+  fi
+
+  require_tool rsync
+  sync_sources "$config" "$dry_run"
+
+  if [ "$dry_run" -eq 1 ]; then
+    printf 'dry run: manifest skipped\n'
+    return 0
+  fi
+
+  manifest_write "$ROOT_DIR" "$ROOT_DIR/$manifest" "$algorithm"
+}
+
+main "$@"
